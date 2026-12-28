@@ -1,5 +1,6 @@
 ﻿<#
-  호야 계정 바꾸기 — 이미 깔린 도구의 로그인 계정만 바꾼다. 아무것도 설치하지 않는다.
+  호야 계정 바꾸기 — 이미 깔린 도구의 로그인 계정만 바꾼다. 프로그램을 설치하지 않는다.
+  (컴퓨터 이름이 한글이면 Vercel 이 멈추므로, 물어보고 작은 보정 파일만 만든다)
   대상: Claude Code · GitHub · Vercel · Supabase · Codex(ChatGPT) 중 이 PC 에 깔린 것
 
   옵션  -DryRun   지금 계정만 보여 주고 아무것도 바꾸지 않음
@@ -48,6 +49,57 @@ function Invoke-OpenFirstUrl([scriptblock]$Cmd) {
             $script:UrlOpened = $true
             try { Start-Process $Matches[1]; Say-Ok '브라우저를 열었습니다. 브라우저에서 승인하세요.' } catch { Say-Warn '브라우저를 못 열었습니다. 위 주소를 직접 여세요.' }
         }
+    }
+}
+
+# ── 한글 컴퓨터 이름 보정 ──
+#  Vercel CLI 는 컴퓨터 이름을 통신 머리말에 그대로 넣어서, 이름에 한글이 있으면 로그인·토큰 갱신이
+#  "Cannot convert argument to a ByteString" 오류로 죽는다 (69.10.0 에서 재현, 2026-12-28).
+#  컴퓨터 이름은 그대로 두고 vercel 을 실행할 때만 영문 이름(HOYA-PC)을 보여 주는 실행 파일을 PATH 맨 앞에 둔다.
+$VercelShimDir = Join-Path $env:LOCALAPPDATA 'HoyaKit\shim'
+function Test-NonAsciiHost {
+    $n = "$env:COMPUTERNAME"
+    try { $n += [Net.Dns]::GetHostName() } catch {}
+    try { $n += (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters' -ErrorAction Stop).Hostname } catch {}
+    return ($n -match '[^\x00-\x7F]')
+}
+function Get-RealVercelDir {
+    # 보정 파일이 아닌 진짜 vercel.cmd 가 있는 폴더
+    foreach ($c in @(Get-Command vercel.cmd -All -CommandType Application -ErrorAction SilentlyContinue)) {
+        $d = Split-Path $c.Source
+        if ($d.TrimEnd('\') -ne $VercelShimDir) { return $d.TrimEnd('\') }
+    }
+    return $null
+}
+function Test-VercelShimNeeded {
+    if (-not (Test-NonAsciiHost) -or -not (Get-RealVercelDir)) { return $false }
+    $first = Get-Command vercel.cmd -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    return ((Split-Path $first.Source).TrimEnd('\') -ne $VercelShimDir)
+}
+function Install-VercelShim {
+    $real = Get-RealVercelDir
+    New-Item -ItemType Directory -Force $VercelShimDir | Out-Null
+    # 사용자 폴더 이름이 한글이어도 깨지지 않게 %APPDATA% 로 적는다
+    $cmdDir = $real; $shDir = "`$(cygpath -u '$real')"
+    if ($real.StartsWith($env:APPDATA, [StringComparison]::OrdinalIgnoreCase)) {
+        $rest = $real.Substring($env:APPDATA.Length)
+        $cmdDir = "%APPDATA%$rest"; $shDir = "`$(cygpath -u `"`$APPDATA`")$($rest.Replace('\', '/'))"
+    }
+    $oem = [Text.Encoding]::GetEncoding([Globalization.CultureInfo]::CurrentCulture.TextInfo.OEMCodePage)
+    $utf8 = New-Object System.Text.UTF8Encoding $false
+    # setlocal 을 쓰면 안 된다: npm 의 vercel.cmd 가 중간에 설정을 되돌려 보정이 풀린다
+    foreach ($n in 'vercel', 'vc') {
+        [IO.File]::WriteAllText((Join-Path $VercelShimDir "$n.cmd"), "@echo off`r`nset `"_CLUSTER_NETWORK_NAME_=HOYA-PC`"`r`n`"$cmdDir\$n.cmd`" %*`r`n", $oem)
+        [IO.File]::WriteAllText((Join-Path $VercelShimDir $n), "#!/bin/sh`nexport _CLUSTER_NETWORK_NAME_=HOYA-PC`nexec `"$shDir/$n`" `"`$@`"`n", $utf8)   # Git Bash (Claude Code) 용
+    }
+    # 진짜 vercel 보다 먼저 찾게 사용자 PATH 맨 앞에 넣는다
+    $u = @("$([Environment]::GetEnvironmentVariable('Path', 'User'))" -split ';' | Where-Object { $_ -and $_ -ne $VercelShimDir })
+    [Environment]::SetEnvironmentVariable('Path', ((@($VercelShimDir) + $u) -join ';'), 'User')
+    $env:Path = "$VercelShimDir;$env:Path"
+    Say-Ok '컴퓨터 이름이 한글이라 Vercel 이 멈추는 문제를 보정했습니다. (컴퓨터 이름은 그대로)'
+    Say-Info "되돌리기: $VercelShimDir 폴더를 지우면 됩니다."
+    foreach ($p in ("$([Environment]::GetEnvironmentVariable('Path', 'Machine'))" -split ';')) {
+        if ($p -and (Test-Path (Join-Path $p 'vercel.cmd') -ErrorAction SilentlyContinue)) { Say-Warn "vercel 이 시스템 폴더($p)에도 있어 새 창에서는 보정이 안 먹을 수 있습니다. 그러면 컴퓨터 이름을 영문으로 바꾸세요." }
     }
 }
 
@@ -113,6 +165,11 @@ function Switch-Account([string]$Key, [bool]$SignedIn, [string]$Old) {
     if ($set) {
         Say-Fail "환경 변수 $($set -join ', ') 가 설정돼 있어 계정을 바꿔도 소용이 없습니다. 그 변수를 지운 뒤 다시 하세요. (바꾸지 않았습니다)"
         return
+    }
+    if ($Key -eq 'vercel' -and (Test-VercelShimNeeded)) {
+        Say-Warn '컴퓨터 이름에 한글이 있어 Vercel 로그인이 오류로 멈춥니다.'
+        if (Ask-YesNo '보정 파일을 만들까요? (컴퓨터 이름은 그대로. 안 만들면 나중에 배포할 때 또 멈출 수 있음)' $true) { Install-VercelShim }
+        else { $env:_CLUSTER_NETWORK_NAME_ = 'HOYA-PC' }   # 이 창에서만
     }
     if ($SignedIn) {
         if (-not (& $t.Logout $Old)) { Say-Fail '로그아웃이 안 됐습니다. 계정을 바꾸지 않았습니다.'; return }
